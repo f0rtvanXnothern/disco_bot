@@ -19,7 +19,7 @@ from telegram.ext import (
 
 BOT_TOKEN = "ТОКЕН БОТА"
 ADMIN_IDS = {
-    ,      # Ты
+    ТЕЛЕГРАМ АЙДИ,      # Ты
 }# После команды /myid укажи здесь свой ID, например {123456789}
 
 DB_NAME = "djs.sqlite3"
