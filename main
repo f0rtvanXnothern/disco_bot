@@ -1,0 +1,740 @@
+import logging
+import re
+import sqlite3
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError, BadRequest
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
+)
+
+# ============================================================
+# НАСТРОЙКИ — ЗАПОЛНИ ПЕРЕД ЗАПУСКОМ
+# ============================================================
+
+BOT_TOKEN = "ВСТАВКА ВАШЕГО БОТ ТОКЕНА"
+ADMIN_IDS = {
+    7497611713      # Иван
+}# После команды /myid укажи здесь свой ID, например {123456789}
+
+DB_NAME = "djs.sqlite3"
+
+# Эти диджеи добавятся автоматически при первом запуске,
+# если база данных ещё пустая.
+INITIAL_DJS = [
+    ("Иван", 7497611713),
+]
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# БАЗА ДАННЫХ
+# ============================================================
+
+def init_db():
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS djs (
+                chat_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                request_count INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dj_queue_messages (
+                chat_id INTEGER PRIMARY KEY,
+                message_id INTEGER NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS dj_preferences (
+                chat_id INTEGER PRIMARY KEY,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                active INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_settings (key, value) VALUES (?, ?)",
+            ("orders_enabled", "1")
+        )
+
+        count = conn.execute("SELECT COUNT(*) FROM djs").fetchone()[0]
+
+        if count == 0:
+            conn.executemany(
+                "INSERT INTO djs (name, chat_id, active) VALUES (?, ?, 1)",
+                INITIAL_DJS,
+            )
+
+
+def get_active_djs():
+    with sqlite3.connect(DB_NAME) as conn:
+        return conn.execute(
+            "SELECT name, chat_id FROM djs WHERE active = 1 ORDER BY name COLLATE NOCASE"
+        ).fetchall()
+
+
+def register_bot_user(update: Update):
+    """Сохраняет пользователя, который написал боту в личные сообщения."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if user is None or chat is None or chat.type != "private":
+        return
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            """
+            INSERT INTO bot_users (user_id, active)
+            VALUES (?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET active = 1
+            """,
+            (user.id,),
+        )
+
+
+def get_broadcast_users():
+    with sqlite3.connect(DB_NAME) as conn:
+        return [
+            row[0] for row in conn.execute(
+                "SELECT user_id FROM bot_users WHERE active = 1 ORDER BY user_id"
+            ).fetchall()
+        ]
+
+
+def orders_are_open():
+    with sqlite3.connect(DB_NAME) as conn:
+        row = conn.execute(
+            "SELECT value FROM bot_settings WHERE key = ?",
+            ("orders_enabled",)
+        ).fetchone()
+    return row is not None and row[0] == "1"
+
+
+def set_orders_open(is_open):
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("orders_enabled", "1" if is_open else "0")
+        )
+
+
+def is_admin(update: Update) -> bool:
+    return bool(update.effective_user and update.effective_user.id in ADMIN_IDS)
+
+def is_active_dj(user_id: int) -> bool:
+    with sqlite3.connect(DB_NAME) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM djs WHERE chat_id = ? AND active = 1",
+            (user_id,),
+        ).fetchone()
+    return row is not None
+
+
+def notifications_enabled(user_id: int) -> bool:
+    # По умолчанию уведомления включены, чтобы сохранить прежнее поведение.
+    with sqlite3.connect(DB_NAME) as conn:
+        row = conn.execute(
+            "SELECT notifications_enabled FROM dj_preferences WHERE chat_id = ?",
+            (user_id,),
+        ).fetchone()
+    return True if row is None else bool(row[0])
+
+
+def set_notifications_enabled(user_id: int, enabled: bool):
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            """
+            INSERT INTO dj_preferences (chat_id, notifications_enabled)
+            VALUES (?, ?)
+            ON CONFLICT(chat_id)
+            DO UPDATE SET notifications_enabled = excluded.notifications_enabled
+            """,
+            (user_id, 1 if enabled else 0),
+        )
+
+
+def normalize_track(track: str, artist: str) -> str:
+    return f"{' '.join(track.casefold().split())}|||{' '.join(artist.casefold().split())}"
+
+
+def build_queue():
+    with sqlite3.connect(DB_NAME) as conn:
+        tracks = conn.execute(
+            "SELECT id, track, artist, request_count FROM tracks ORDER BY id"
+        ).fetchall()
+
+    if not tracks:
+        return "🎧 ОЧЕРЕДЬ ТРЕКОВ\n\nПока нет заказанных треков."
+
+    lines = ["🎧 ОЧЕРЕДЬ ТРЕКОВ\n"]
+    for number, (track_id, track, artist, count) in enumerate(tracks, start=1):
+        suffix = f" ×{count}" if count > 1 else ""
+        lines.append(f"{number}. {track} — {artist}{suffix}")
+
+    lines.append("\nЧтобы убрать проигранный трек, напиши /played номер.")
+    return "\n".join(lines)
+
+
+async def update_dj_queue(context: ContextTypes.DEFAULT_TYPE):
+    text = build_queue()
+    for name, chat_id in get_active_djs():
+        with sqlite3.connect(DB_NAME) as conn:
+            saved = conn.execute(
+                "SELECT message_id FROM dj_queue_messages WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+
+        if saved:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=saved[0],
+                    text=text,
+                )
+                continue
+            except BadRequest as error:
+                if "Message is not modified" in str(error):
+                    continue
+                logger.warning("Не удалось обновить очередь для %s: %s", name, error)
+            except TelegramError:
+                logger.exception("Ошибка обновления очереди для %s", name)
+
+        try:
+            sent = await context.bot.send_message(
+                chat_id=chat_id, text=text
+            )
+            with sqlite3.connect(DB_NAME) as conn:
+                conn.execute(
+                    """INSERT INTO dj_queue_messages (chat_id, message_id)
+                       VALUES (?, ?)
+                       ON CONFLICT(chat_id) DO UPDATE
+                       SET message_id = excluded.message_id""",
+                    (chat_id, sent.message_id),
+                )
+        except TelegramError:
+            logger.exception(
+                "Не удалось отправить очередь диджею %s (ID %s). "
+                "Ему нужно один раз открыть бота и нажать /start.",
+                name, chat_id,
+            )
+
+
+async def notifications_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_active_dj(user_id):
+        await update.effective_message.reply_text(
+            "⛔ Настраивать уведомления могут только активные диджеи."
+        )
+        return
+
+    enabled = notifications_enabled(user_id)
+    status = "включены 🔔" if enabled else "выключены 🔕"
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔔 Включить", callback_data="notif_on"),
+            InlineKeyboardButton("🔕 Выключить", callback_data="notif_off"),
+        ]
+    ])
+    await update.effective_message.reply_text(
+        f"Уведомления о новых заявках сейчас {status}.\\n"
+        "Выбери, получать ли отдельные сообщения о новых заказах. "
+        "Общий плейлист останется доступен и будет обновляться.",
+        reply_markup=keyboard,
+    )
+
+
+async def notification_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+
+    if not is_active_dj(user_id):
+        await query.answer("⛔ Эта настройка доступна только диджеям.", show_alert=True)
+        return
+
+    if query.data == "notif_on":
+        set_notifications_enabled(user_id, True)
+        status = "включены 🔔"
+        answer = "Уведомления включены."
+    elif query.data == "notif_off":
+        set_notifications_enabled(user_id, False)
+        status = "выключены 🔕"
+        answer = "Уведомления выключены."
+    else:
+        await query.answer()
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔔 Включить", callback_data="notif_on"),
+            InlineKeyboardButton("🔕 Выключить", callback_data="notif_off"),
+        ]
+    ])
+    await query.answer(answer)
+    await query.edit_message_text(
+        f"Уведомления о новых заявках сейчас {status}.\\n"
+        "Общий плейлист продолжит обновляться.",
+        reply_markup=keyboard,
+    )
+
+
+async def show_playlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    if not (is_active_dj(user_id) or user_id in ADMIN_IDS):
+        await update.effective_message.reply_text(
+            "⛔ Просматривать плейлист могут только диджеи."
+        )
+        return
+
+    text = build_queue()
+    await update.effective_message.reply_text(text)
+
+
+async def mark_track_played(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    message = update.effective_message
+
+    if not (is_active_dj(user_id) or user_id in ADMIN_IDS):
+        await message.reply_text("⛔ Убирать треки могут только диджеи.")
+        return
+
+    if len(context.args) != 1:
+        await message.reply_text(
+            "Формат команды: /played номер\n\n"
+            "Например: /played 1 — убрать первый трек из плейлиста."
+        )
+        return
+
+    try:
+        number = int(context.args[0])
+        if number < 1:
+            raise ValueError
+    except ValueError:
+        await message.reply_text("❌ Укажи положительный номер трека, например /played 1.")
+        return
+
+    # Номер соответствует текущей позиции в очереди (сортировка по id).
+    # BEGIN IMMEDIATE не даёт другой операции изменить очередь между выбором и удалением.
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        track = conn.execute(
+            "SELECT id, track, artist FROM tracks ORDER BY id LIMIT 1 OFFSET ?",
+            (number - 1,),
+        ).fetchone()
+
+        if track is not None:
+            conn.execute("DELETE FROM tracks WHERE id = ?", (track[0],))
+
+    if track is None:
+        await message.reply_text(f"❌ Трека под номером {number} нет в плейлисте.")
+        return
+
+    await update_dj_queue(context)
+    await message.reply_text(f"✅ Убран из плейлиста: {track[1]} — {track[2]}")
+
+
+
+# ============================================================
+# ОБЩИЕ КОМАНДЫ
+# ============================================================
+
+async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        f"Твой Telegram ID: {update.effective_user.id}"
+    )
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_bot_user(update)
+    await update.effective_message.reply_text(
+        "🎧 Привет! Здесь можно заказать трек на дискотеке.\n\n"
+        "Отправь название и исполнителя ОДНИМ сообщением в формате:\n\n"
+        "Название трека - Исполнитель\n\n"
+        "Например:\nBeliever - Imagine Dragons\n\n"
+        "Для отмены заказа напиши /cancel."
+    )
+    if is_active_dj(update.effective_user.id):
+        await update_dj_queue(context)
+
+
+# АДМИНИСТРАТИВНЫЕ КОМАНДЫ
+# ============================================================
+
+async def show_djs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Эта команда доступна только администратору.")
+        return
+
+    djs = get_active_djs()
+    if not djs:
+        await update.effective_message.reply_text("Список активных диджеев пуст.")
+        return
+
+    lines = ["🎧 АКТИВНЫЕ ДИДЖЕИ:\n"]
+    for number, (name, chat_id) in enumerate(djs, start=1):
+        lines.append(f"{number}. {name} — ID: {chat_id}")
+
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def add_dj(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Эта команда доступна только администратору.")
+        return
+
+    if len(context.args) < 2:
+        await update.effective_message.reply_text(
+            "Формат команды:\n/adddj Имя Telegram_ID\n\n"
+            "Пример:\n/adddj Максим 123456789"
+        )
+        return
+
+    name = " ".join(context.args[:-1]).strip()
+    try:
+        chat_id = int(context.args[-1])
+        if chat_id <= 0:
+            raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text("❌ Telegram ID должен быть положительным числом.")
+        return
+
+    if not name:
+        await update.effective_message.reply_text("❌ Укажи имя диджея.")
+        return
+
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            """
+            INSERT INTO djs (name, chat_id, active)
+            VALUES (?, ?, 1)
+            ON CONFLICT(chat_id)
+            DO UPDATE SET name = excluded.name, active = 1
+            """,
+            (name, chat_id),
+        )
+
+    await update.effective_message.reply_text(
+        f"✅ Диджей {name} добавлен или снова активирован.\nID: {chat_id}\n\n"
+        "Пусть он один раз откроет бота и нажмёт /start, чтобы бот мог присылать ему очередь."
+    )
+
+
+async def remove_dj(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Эта команда доступна только администратору.")
+        return
+
+    if len(context.args) != 1:
+        await update.effective_message.reply_text(
+            "Формат команды:\n/removedj Telegram_ID\n\n"
+            "Пример:\n/removedj 123456789"
+        )
+        return
+
+    try:
+        chat_id = int(context.args[0])
+    except ValueError:
+        await update.effective_message.reply_text("❌ Неверный Telegram ID.")
+        return
+
+    with sqlite3.connect(DB_NAME) as conn:
+        cursor = conn.execute(
+            "UPDATE djs SET active = 0 WHERE chat_id = ? AND active = 1",
+            (chat_id,),
+        )
+
+    if cursor.rowcount:
+        await update.effective_message.reply_text("✅ Диджей убран из активного списка.")
+    else:
+        await update.effective_message.reply_text("❌ Активный диджей с таким ID не найден.")
+
+
+async def pause_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Нет доступа.")
+        return
+
+    set_orders_open(False)
+    await update.effective_message.reply_text(
+        "⏸️ Приём заявок временно остановлен."
+    )
+
+
+async def resume_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Нет доступа.")
+        return
+
+    set_orders_open(True)
+    await update.effective_message.reply_text(
+        "🎵 Приём заявок открыт!"
+    )
+
+
+async def order_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Нет доступа.")
+        return
+
+    if orders_are_open():
+        await update.effective_message.reply_text(
+            "🎵 Приём заявок открыт!"
+        )
+    else:
+        await update.effective_message.reply_text(
+            "⏸️ Приём заявок временно остановлен."
+        )
+
+
+async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Рассылку могут запускать только активные диджеи.
+    user_id = update.effective_user.id
+    if not is_active_dj(user_id):
+        await update.effective_message.reply_text(
+            "⛔ Команда /broadcast доступна только активным диджеям."
+        )
+        return
+
+    message = " ".join(context.args).strip()
+    # Поддерживаем оба варианта: /broadcast текст и /broadcast "текст".
+    if len(message) >= 2 and message[0] == message[-1] and message[0] in ('"', "'"):
+        message = message[1:-1].strip()
+
+    if not message:
+        await update.effective_message.reply_text(
+            'Укажи текст сообщения.\nПример: /broadcast "Сегодня вечеринка начинается в 19:00"'
+        )
+        return
+
+    recipients = get_broadcast_users()
+    if not recipients:
+        await update.effective_message.reply_text(
+            "Пока нет пользователей, которым можно отправить сообщение."
+        )
+        return
+
+    sent_count = 0
+    failed_count = 0
+    for recipient_id in recipients:
+        try:
+            await context.bot.send_message(
+                chat_id=recipient_id,
+                text=message,
+            )
+            sent_count += 1
+        except TelegramError as error:
+            failed_count += 1
+            logger.warning(
+                "Не удалось отправить рассылку пользователю %s: %s",
+                recipient_id, error,
+            )
+
+    await update.effective_message.reply_text(
+        f"📢 Рассылка завершена.\n"
+        f"✅ Доставлено: {sent_count}\n"
+        f"⚠️ Не доставлено: {failed_count}"
+    )
+
+
+async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("⛔ Эта команда доступна только администратору.")
+        return
+
+    await update.effective_message.reply_text(
+        "⚙️ КОМАНДЫ АДМИНИСТРАТОРА\n\n"
+        "/djs — список активных диджеев\n"
+        "/adddj Имя ID — добавить диджея\n"
+        "/removedj ID — убрать диджея\n"
+        "/pause — остановить приём заявок\n"
+        "/resume — открыть приём заявок\n"
+        "/orderstatus — проверить состояние приёма\n"
+        "/playlist — посмотреть текущий плейлист\n"
+        "/played номер — убрать трек из плейлиста по номеру\n"
+        "/myid — узнать свой Telegram ID\n"
+        "/adminhelp — эта справка\n\n"
+        "/broadcast — отправить сообщение ВСЕМ пользователям бота\n\n"
+        "Пользовательские команды:\n"
+        "/start — заказать трек\n"
+        "/cancel — отменить текущий заказ"
+    )
+
+
+# ============================================================
+# ПРИЁМ ЗАКАЗА ОДНИМ СООБЩЕНИЕМ
+# ============================================================
+
+async def receive_track(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_bot_user(update)
+    if not orders_are_open():
+        await update.effective_message.reply_text(
+            "⏸️ Приём заявок временно остановлен."
+        )
+        return
+
+    text = (update.effective_message.text or "").strip()
+    parts = re.split(r"\s*[-–—]\s*", text, maxsplit=1)
+    if len(parts) == 1:
+        parts = text.rsplit(maxsplit=1)
+
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        await update.effective_message.reply_text(
+            "❌ Не удалось распознать заявку.\n\n"
+            "Отправь название и исполнителя одним сообщением:\n"
+            "Название трека - Исполнитель\n\n"
+            "Например:\nBeliever - Imagine Dragons"
+        )
+        return
+
+    track, artist = parts[0].strip(), parts[1].strip()
+    if len(track) > 150 or len(artist) > 150:
+        await update.effective_message.reply_text(
+            "❌ Слишком длинное название или имя исполнителя."
+        )
+        return
+
+    if not get_active_djs():
+        await update.effective_message.reply_text(
+            "❌ Сейчас нет активных диджеев. Попробуй обратиться к организатору."
+        )
+        return
+
+    key = normalize_track(track, artist)
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            """
+            INSERT INTO tracks (track, artist, normalized_key, request_count)
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT(normalized_key)
+            DO UPDATE SET request_count = request_count + 1
+            """,
+            (track, artist, key),
+        )
+
+    # Обновляем общую очередь и отдельно уведомляем диджеев о новой заявке.
+    await update_dj_queue(context)
+
+    delivered = []
+    failed = []
+    requester = update.effective_user
+    username = f"@{requester.username}" if requester.username else "не указан"
+    notice = (
+        "🎵 НОВАЯ ЗАЯВКА\n\n"
+        f"🎧 Трек: {track}\n"
+        f"🎤 Исполнитель: {artist}\n\n"
+        f"👤 Заказчик: {requester.full_name}\n"
+        f"📱 Username: {username}"
+    )
+
+    for dj_name, chat_id in get_active_djs():
+        if not notifications_enabled(chat_id):
+            continue
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=notice)
+            delivered.append(dj_name)
+        except TelegramError:
+            logger.exception(
+                "Не удалось отправить уведомление о заявке диджею %s (ID %s)",
+                dj_name, chat_id,
+            )
+            failed.append(dj_name)
+
+    if delivered:
+        answer = f"✅ Заявка принята!\n\n🎵 {track} — {artist}"
+        if failed:
+            answer += "\n\n⚠️ Не удалось уведомить: " + ", ".join(failed)
+        await update.effective_message.reply_text(answer)
+    elif failed:
+        await update.effective_message.reply_text(
+            "⚠️ Заявка сохранена в плейлисте, но уведомление не доставлено. "
+            "Проверьте, что диджеи открыли бота и нажали /start."
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"✅ Заявка принята!\n\n🎵 {track} — {artist}\n"
+            "🔕 Отдельные уведомления у диджеев выключены. Трек добавлен в общий плейлист."
+        )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "Отменять нечего: просто отправь название трека и исполнителя одним сообщением."
+    )
+
+
+# ЗАПУСК БОТА
+# ============================================================
+
+def main():
+    if not BOT_TOKEN or BOT_TOKEN == "ВСТАВЬ_НОВЫЙ_ТОКЕН_ОТ_BOTFATHER":
+        raise ValueError("Вставь новый токен бота в переменную BOT_TOKEN.")
+
+    init_db()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    # Команды вне сценария заказа
+    app.add_handler(CommandHandler("myid", my_id))
+    app.add_handler(CommandHandler("djs", show_djs))
+    app.add_handler(CommandHandler("adddj", add_dj))
+    app.add_handler(CommandHandler("removedj", remove_dj))
+    app.add_handler(CommandHandler("pause", pause_orders))
+    app.add_handler(CommandHandler("resume", resume_orders))
+    app.add_handler(CommandHandler("orderstatus", order_status))
+    app.add_handler(CommandHandler("playlist", show_playlist))
+    app.add_handler(CommandHandler("played", mark_track_played))
+    app.add_handler(CommandHandler("notifications", notifications_command))
+    app.add_handler(CommandHandler("broadcast", broadcast))
+    app.add_handler(CommandHandler("adminhelp", admin_help))
+
+    # /start нужен только для первого открытия бота.
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CallbackQueryHandler(notification_callback, pattern=r"^notif_(on|off)$"))
+
+    # Обычные сообщения сразу становятся заявками — без предварительного /start.
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_track))
+
+    if not ADMIN_IDS:
+        print("ВНИМАНИЕ: ADMIN_IDS пока пуст. Напиши боту /myid, добавь свой ID в ADMIN_IDS и перезапусти бота.")
+
+    print("Бот запущен. Для остановки нажми Ctrl+C.")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
